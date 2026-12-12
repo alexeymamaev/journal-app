@@ -247,6 +247,7 @@ async function loadConfig() {
 async function saveConfig(cfg) {
   cfg.id = CONFIG_ID;
   await db.config.put(cfg);
+  if (state.config?.activeProfileId !== cfg.activeProfileId) state.composer = null;
 }
 
 // ---------- utilities ----------
@@ -465,11 +466,43 @@ function unionThemesFromCategories(categoryKeys) {
   return [...set];
 }
 
+function feedingFields(type) {
+  if (type?.source !== 'user') return null;
+  const title = type.label.replace(/🍼\uFE0F?/gu, '').trim().toLowerCase();
+  if (title !== 'кормление') return null;
+  const single = type.fields.filter(f => f.kind === 'single');
+  const milk = single.find(f => /^молоко\s*,\s*мл$/iu.test(f.label.trim()));
+  const formula = single.find(f => /^смесь\s*,\s*мл$/iu.test(f.label.trim()));
+  return milk && formula ? { milk, formula } : null;
+}
+
+function feedingVolumes(schema, fields) {
+  function volume(field) {
+    const value = fields?.[field.key];
+    const option = field.options.find(o => o.key === value);
+    const label = option?.label ?? value;
+    if (typeof label !== 'string' && typeof label !== 'number') return 0;
+    const match = /^(\d+)(?:\s*мл)?$/iu.exec(String(label).trim());
+    return match && Number.isSafeInteger(Number(match[1])) ? Number(match[1]) : 0;
+  }
+  const milk = volume(schema.milk);
+  const formula = volume(schema.formula);
+  return { milk, formula, total: milk + formula };
+}
+
+function feedingBreakdown({ milk, formula }) {
+  return `Молоко ${milk} мл · Смесь ${formula} мл`;
+}
+
 function eventSummary(ev) {
   const type = window.TYPE_BY_KEY[ev.type];
   if (!type) return ev.labelSnapshot || ev.type;
   const parts = [];
+  const feeding = feedingFields(type);
+  const volumes = feeding && feedingVolumes(feeding, ev.fields);
+  if (volumes?.total) parts.push(`${volumes.total} мл`, feedingBreakdown(volumes));
   for (const f of type.fields) {
+    if (volumes?.milk && f === feeding.milk || volumes?.formula && f === feeding.formula) continue;
     if (f.kind === 'text') continue;
     const v = ev.fields?.[f.key];
     if (v == null || (Array.isArray(v) && v.length === 0)) continue;
@@ -542,7 +575,10 @@ if (document.readyState === 'loading') {
   boot();
 }
 
+let stopFeedingSummary;
 function setScreen(node) {
+  stopFeedingSummary?.();
+  stopFeedingSummary = null;
   const root = $('#app');
   root.replaceChildren(node);
 }
@@ -807,6 +843,61 @@ function renderV3Banners(profile) {
   return wrap;
 }
 
+function showFeedingSummary(node, profile) {
+  const schemas = new Map();
+  for (const key of getProfileThemeKeys(profile)) {
+    const fields = feedingFields(window.TYPE_BY_KEY[key]);
+    if (fields) schemas.set(key, fields);
+  }
+  if (!schemas.size) return;
+  const summary = $('[data-feeding-summary]', node);
+  let timer;
+  let revision = 0;
+  async function refresh() {
+    const current = ++revision;
+    clearTimeout(timer);
+    const now = new Date();
+    const midnight = new Date(now);
+    midnight.setHours(24, 0, 0, 0);
+    timer = setTimeout(update, midnight - now);
+    // A record can contain events on different days. Its sortMoment is the earliest.
+    const totals = await db.transaction('r', db.events, db.records, async () => {
+      const events = await db.events.where('moment').between(startOfDayIso(now), midnight.toISOString())
+        .filter(e => schemas.has(e.type)).toArray();
+      const ids = [...new Set(events.map(e => e.recordId))];
+      const records = await db.records.bulkGet(ids);
+      const saved = new Set(records.filter(r => r?.profileId === profile.id && r.status === 'saved').map(r => r.id));
+      const result = { count: 0, milk: 0, formula: 0 };
+      for (const event of events) {
+        if (!saved.has(event.recordId)) continue;
+        const volumes = feedingVolumes(schemas.get(event.type), event.fields);
+        if (!volumes.total) continue;
+        result.count++;
+        result.milk += volumes.milk;
+        result.formula += volumes.formula;
+      }
+      return result;
+    });
+    if (current !== revision) return;
+    const { count, milk, formula } = totals;
+    const word = pluralRu(count, ['кормление', 'кормления', 'кормлений']);
+    $('[data-feeding-count]', summary).textContent = `🍼 Сегодня · ${count} ${word} · ${milk + formula} мл`;
+    $('[data-feeding-detail]', summary).textContent = feedingBreakdown(totals);
+    summary.hidden = false;
+  }
+  function update() { refresh().catch(showError); }
+  function resume() { if (!document.hidden) update(); }
+  document.addEventListener('visibilitychange', resume);
+  window.addEventListener('pageshow', resume);
+  stopFeedingSummary = () => {
+    revision++;
+    clearTimeout(timer);
+    document.removeEventListener('visibilitychange', resume);
+    window.removeEventListener('pageshow', resume);
+  };
+  update();
+}
+
 async function renderMain() {
   state.screen = 'main';
   const node = cloneTpl('tpl-main');
@@ -876,6 +967,7 @@ async function renderMain() {
   $('[data-history]', node).addEventListener('click', () => renderHistory());
 
   setScreen(node);
+  showFeedingSummary(node, profile);
 }
 
 function renderTileGrid(root, typeKeys, onTap) {
@@ -889,7 +981,7 @@ function renderTileGrid(root, typeKeys, onTap) {
     tile.innerHTML = `
       <span class="tile-icon">${t.icon}</span>
       <span class="tile-label">${t.label}</span>
-      <span class="tile-sub">${t.description}</span>
+      <span class="tile-sub">${escapeHtml(t.description || '')}</span>
     `;
     tile.addEventListener('click', () => onTap(k));
     root.appendChild(tile);
@@ -2172,11 +2264,22 @@ function renderSheet() {
   const body = $('[data-fields]', node);
   const activeProfile = getActiveProfile();
   const overrides = activeProfile?.themeFieldOverrides?.[st.typeKey] || {};
+  const feeding = feedingFields(type);
   for (const f of type.fields) {
     // v3: optional поле может быть выключено на уровне профиля.
     // Required поля игнорируют override.
     if (!f.required && overrides[f.key] === false) continue;
-    body.appendChild(renderField(f));
+    body.appendChild(renderField(f, !!feeding && (f === feeding.milk || f === feeding.formula)));
+  }
+  if (feeding) {
+    const total = document.createElement('output');
+    total.className = 'feeding-total';
+    const updateTotal = () => {
+      total.textContent = `Итого ${feedingVolumes(feeding, st.draft.fields).total} мл`;
+    };
+    body.addEventListener('click', updateTotal);
+    updateTotal();
+    body.after(total);
   }
 
   const ticksEl = $('[data-retro-ticks]', node);
@@ -2351,7 +2454,7 @@ function renderSheet() {
   setScreen(node);
 }
 
-function renderField(f) {
+function renderField(f, feedingVolume = false) {
   const wrap = document.createElement('div');
   wrap.className = 'field';
   const lbl = document.createElement('div');
@@ -2370,9 +2473,11 @@ function renderField(f) {
       b.className = 'opt' + (draft.fields[f.key] === o.key ? ' selected' : '');
       b.textContent = o.label;
       b.addEventListener('click', () => {
-        draft.fields[f.key] = o.key;
+        const clear = feedingVolume && !f.required && draft.fields[f.key] === o.key;
+        if (clear) delete draft.fields[f.key];
+        else draft.fields[f.key] = o.key;
         $$('.opt', row).forEach(x => x.classList.remove('selected'));
-        b.classList.add('selected');
+        b.classList.toggle('selected', !clear);
       });
       row.appendChild(b);
     }

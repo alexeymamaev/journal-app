@@ -154,6 +154,19 @@ textarea:focus, input:focus { outline: 2px solid var(--focus); outline-offset: 1
   justify-content: space-between;
   padding: 4px 2px 18px;
 }
+.main-head:has(.feeding-summary:not([hidden])) { flex-wrap: wrap; }
+.feeding-summary {
+  flex-basis: 100%;
+  padding: 3px 8px 0;
+  font-size: 14px;
+}
+.feeding-summary strong, .feeding-total { font-weight: 600; }
+.feeding-summary [data-feeding-detail] {
+  margin-top: 2px;
+  color: var(--ink-muted);
+  font-size: 13px;
+}
+.feeding-total { padding: 0 14px 12px; font-size: 15px; }
 .subject {
   display: flex;
   align-items: center;
