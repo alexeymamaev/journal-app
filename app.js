@@ -468,22 +468,27 @@ function unionThemesFromCategories(categoryKeys) {
 
 function feedingFields(type) {
   if (type?.source !== 'user') return null;
-  const title = type.label.replace(/🍼\uFE0F?/gu, '').trim().toLowerCase();
-  if (title !== 'кормление') return null;
-  const single = type.fields.filter(f => f.kind === 'single');
-  const milk = single.find(f => /^молоко\s*,\s*мл$/iu.test(f.label.trim()));
-  const formula = single.find(f => /^смесь\s*,\s*мл$/iu.test(f.label.trim()));
-  return milk && formula ? { milk, formula } : null;
+  if (!/^(?:🍼\uFE0F?\s*)?кормление(?:\s*🍼\uFE0F?)?$/iu.test(type.label.trim())) return null;
+  const choices = type.fields.filter(f => f.kind === 'single' || f.kind === 'multi');
+  const milk = choices.filter(f => /^молоко(?:\s*,\s*мл)?$/iu.test(f.label.trim()));
+  const formula = choices.filter(f => /^смесь(?:\s*,\s*мл)?$/iu.test(f.label.trim()));
+  return milk.length === 1 && formula.length === 1 ? { milk: milk[0], formula: formula[0] } : null;
 }
 
 function feedingVolumes(schema, fields) {
-  function volume(field) {
-    const value = fields?.[field.key];
+  function optionVolume(field, value) {
     const option = field.options.find(o => o.key === value);
     const label = option?.label ?? value;
     if (typeof label !== 'string' && typeof label !== 'number') return 0;
     const match = /^(\d+)(?:\s*мл)?$/iu.exec(String(label).trim());
     return match && Number.isSafeInteger(Number(match[1])) ? Number(match[1]) : 0;
+  }
+  function volume(field) {
+    const value = fields?.[field.key];
+    if (field.kind === 'multi' && Array.isArray(value)) {
+      return [...new Set(value)].reduce((sum, key) => sum + optionVolume(field, key), 0);
+    }
+    return optionVolume(field, value);
   }
   const milk = volume(schema.milk);
   const formula = volume(schema.formula);
@@ -1222,7 +1227,7 @@ async function renderSettings() {
   const aboutGroup = sgGroup();
   aboutGroup.appendChild(sgRow({
     title: 'Версия',
-    value: '0.6.0',
+    value: `${KJ_RELEASE.version} · ${KJ_RELEASE.build}`,
     staticRow: true,
   }));
   const storageRow = sgRow({
@@ -2485,7 +2490,10 @@ function renderField(f, feedingVolume = false) {
   } else if (f.kind === 'multi') {
     const row = document.createElement('div');
     row.className = 'opt-row';
-    if (!Array.isArray(draft.fields[f.key])) draft.fields[f.key] = [];
+    if (!Array.isArray(draft.fields[f.key])) {
+      const value = draft.fields[f.key];
+      draft.fields[f.key] = feedingVolume && value != null ? [value] : [];
+    }
     for (const o of f.options) {
       const b = document.createElement('button');
       b.type = 'button';

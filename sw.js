@@ -1,8 +1,10 @@
-const CACHE = 'kidjournal-v5-18';
+importScripts('./release.js');
+const CACHE = `kidjournal-${KJ_RELEASE.build}`;
 const ASSETS = [
   './',
   'index.html',
   'style.css',
+  'release.js',
   'app.js',
   'manifest.json',
   'config/types.js',
@@ -12,12 +14,13 @@ const ASSETS = [
 ];
 
 self.addEventListener('install', (e) => {
-  e.waitUntil(caches.open(CACHE).then(c => c.addAll(ASSETS)).then(() => self.skipWaiting()));
+  const assets = ASSETS.map(path => new Request(path, { cache: 'reload' }));
+  e.waitUntil(caches.open(CACHE).then(c => c.addAll(assets)).then(() => self.skipWaiting()));
 });
 
 self.addEventListener('activate', (e) => {
   e.waitUntil(
-    caches.keys().then(keys => Promise.all(keys.filter(k => k !== CACHE).map(k => caches.delete(k))))
+    caches.keys().then(keys => Promise.all(keys.filter(k => k.startsWith('kidjournal-') && k !== CACHE).map(k => caches.delete(k))))
       .then(() => self.clients.claim())
   );
 });

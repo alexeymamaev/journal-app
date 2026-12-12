@@ -286,10 +286,11 @@
 <script src="config/types.js"></script>
 <script src="config/categories.js"></script>
 <script src="v3-migrate.js"></script>
+<script src="release.js"></script>
 <script src="app.js"></script>
 <script>
   if ('serviceWorker' in navigator) {
-    window.addEventListener('load', () => navigator.serviceWorker.register('sw.js').catch(()=>{}));
+    window.addEventListener('load', () => navigator.serviceWorker.register('sw.js', { updateViaCache: 'none' }).catch(()=>{}));
   }
 </script>
 </body>
