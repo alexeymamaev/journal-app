@@ -4,6 +4,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, maximum-scale=1, user-scalable=no">
 <meta name="theme-color" content="#f6f5f2">
+<script src="config/skins.js"></script>
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="default">
 <meta name="apple-mobile-web-app-title" content="Kid Journal">
@@ -40,8 +41,11 @@
       </button>
       <button class="settings-link" type="button" data-settings>Настройки</button>
       <div class="feeding-summary" data-feeding-summary hidden>
-        <strong data-feeding-count></strong>
-        <div data-feeding-detail></div>
+        <button type="button" class="feeding-link" data-open-stats>
+          <strong data-feeding-count></strong>
+          <span data-feeding-detail></span>
+          <span class="feeding-link-go">Статистика →</span>
+        </button>
       </div>
     </header>
 
@@ -84,11 +88,77 @@
       <h1>История</h1>
       <button class="history-link" data-export>Экспорт</button>
     </header>
+    <button class="history-stats" data-open-stats>Статистика кормлений →</button>
     <nav class="day-strip hidden" data-day-strip aria-label="Навигация по дням">
       <div class="day-strip-inner" data-day-strip-inner></div>
     </nav>
     <div class="record-list" data-records></div>
   </section>
+</template>
+
+<template id="tpl-feeding-stats">
+  <div class="feeding-stats">
+    <section class="stats-panel" id="stats" aria-label="Объём кормлений">
+     <header class="stats-top">
+       <button type="button" aria-label="Назад" class="square" id="stats-back"><svg class="ic" aria-hidden="true"><use href="#chamomile-i-back"/></svg></button>
+       <div class="stats-title">
+         <h1 tabindex="-1">Кормления</h1>
+         <button class="stats-profile" data-switch><span data-person></span><svg class="ic" aria-hidden="true"><use href="#chamomile-i-down"/></svg></button>
+       </div>
+       <button id="today" class="link">Сегодня</button>
+     </header>
+     <div class="scope" role="group" aria-label="Период">
+      <button data-span="7" aria-pressed="true">Неделя</button>
+      <button data-span="28" aria-pressed="false">4 недели</button>
+     </div>
+     <div id="swipe">
+      <div class="pager">
+       <button id="earlier" aria-label="Назад на один период"><svg class="ic" aria-hidden="true"><use href="#chamomile-i-back"/></svg></button>
+       <button class="period" id="dates" aria-label="Выбрать дату"></button>
+       <button id="later" aria-label="Вперёд на один период"><svg class="ic" aria-hidden="true"><use href="#chamomile-i-back"/></svg></button>
+      </div>
+      <div class="mean">
+       <svg class="art" aria-hidden="true"><use href="#chamomile-bottle"/></svg>
+       <div class="mean-label">В среднем за день</div>
+       <div class="mean-line"><strong id="mean-value"></strong><span id="mean-diff"></span></div>
+       <div id="mean-prev"></div>
+      </div>
+      <p class="stats-empty" hidden></p>
+      <div class="plot-top"><h2>Объём по дням, мл</h2>
+       <button class="info" aria-label="Как считаются объёмы и среднее" data-about><svg class="ic" aria-hidden="true" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9.4"/><path d="M12 11v5m0-9v.5" stroke-width="2.1"/></svg></button>
+      </div>
+      <div id="key"></div>
+      <div id="plot" role="group" aria-label="Кормления по дням"></div>
+      <div class="trend-note" id="trend-note" hidden></div>
+      <div id="plot-help" hidden></div>
+     </div>
+     <div class="compare" id="compare" aria-live="polite"></div>
+    </section>
+    <section class="stats-panel" id="byday" aria-label="Детали по дням">
+     <header class="days-head" id="byday-header">
+        <div><h2>По дням</h2><p id="week-total"></p></div>
+        <button class="person" data-switch><span data-person></span><svg class="ic" aria-hidden="true"><use href="#chamomile-i-user"/></svg></button>
+        <button class="link" id="plot-return">К графику ↑</button>
+     </header>
+     <div id="days"></div>
+    </section>
+    <dialog class="stats-dialog" aria-labelledby="stats-dialog-title">
+      <header>
+        <h2 id="stats-dialog-title"></h2>
+        <button class="dismiss" aria-label="Закрыть"><svg class="ic" aria-hidden="true"><use href="#chamomile-i-close"/></svg></button>
+      </header>
+      <form>
+        <input type="date" required aria-label="Дата кормления">
+        <button class="btn-primary" type="submit">Показать</button>
+      </form>
+      <div class="stats-info">
+        <p>Учитываем сохранённые кормления выбранного профиля. Молоко и смесь в одном кормлении складываем. День определяем по местному времени кормления.</p>
+        <p>Сегодня сравниваем с тем же временем неделю назад. Штриховка обозначает незавершённый день.</p>
+        <p>Среднее считаем за завершённые дни с известными объёмами. Сравниваем с теми же днями предыдущего периода, если для каждого есть данные.</p>
+        <p>Линия на графике за четыре недели показывает среднее за семь дней подряд. При пропусках линия прерывается. Знак ≥ означает, что часть объёмов неизвестна.</p>
+      </div>
+    </dialog>
+  </div>
 </template>
 
 <template id="tpl-export">
@@ -221,6 +291,15 @@
   </section>
 </template>
 
+<template id="tpl-skin-picker">
+  <div class="sg-group">
+    <label class="sg-row sg-skin-row">
+      <span class="sg-row-title">Скин</span>
+      <select data-skin-picker></select>
+    </label>
+  </div>
+</template>
+
 <template id="tpl-settings-profile">
   <section class="settings">
     <header class="sub-head">
@@ -287,6 +366,10 @@
 <script src="config/categories.js"></script>
 <script src="v3-migrate.js"></script>
 <script src="release.js"></script>
+<script src="skins/chamomile-art.js"></script>
+<script src="skins/chamomile.js"></script>
+<script src="feeding.js"></script>
+<script src="feeding-stats.js"></script>
 <script src="app.js"></script>
 <script>
   if ('serviceWorker' in navigator) {

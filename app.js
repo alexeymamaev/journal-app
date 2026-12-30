@@ -395,7 +395,7 @@ async function saveUserType(type, isNew) {
     })),
     createdAt: isNew ? Date.now() : (type.createdAt || Date.now()),
   };
-  await db.userTypes.put(record);
+  await writeUserType(record.key, record);
   if (isNew) {
     // Автоматически включаем в активный профиль.
     const cur = state.config.profiles.find(p => p.id === profile.id);
@@ -427,7 +427,7 @@ async function saveUserType(type, isNew) {
 async function deleteUserType(key) {
   const profile = getActiveProfile();
   if (!profile) return;
-  await db.userTypes.delete(key);
+  await writeUserType(key, null);
   const cur = state.config.profiles.find(p => p.id === profile.id);
   const themes = (cur.themes || []).filter(k => k !== key);
   const overrides = { ...(cur.themeFieldOverrides || {}) };
@@ -466,48 +466,16 @@ function unionThemesFromCategories(categoryKeys) {
   return [...set];
 }
 
-function feedingFields(type) {
-  if (type?.source !== 'user') return null;
-  if (!/^(?:🍼\uFE0F?\s*)?кормление(?:\s*🍼\uFE0F?)?$/iu.test(type.label.trim())) return null;
-  const choices = type.fields.filter(f => f.kind === 'single' || f.kind === 'multi');
-  const milk = choices.filter(f => /^молоко(?:\s*,\s*мл)?$/iu.test(f.label.trim()));
-  const formula = choices.filter(f => /^смесь(?:\s*,\s*мл)?$/iu.test(f.label.trim()));
-  return milk.length === 1 && formula.length === 1 ? { milk: milk[0], formula: formula[0] } : null;
-}
-
-function feedingVolumes(schema, fields) {
-  function optionVolume(field, value) {
-    const option = field.options.find(o => o.key === value);
-    const label = option?.label ?? value;
-    if (typeof label !== 'string' && typeof label !== 'number') return 0;
-    const match = /^(\d+)(?:\s*мл)?$/iu.exec(String(label).trim());
-    return match && Number.isSafeInteger(Number(match[1])) ? Number(match[1]) : 0;
-  }
-  function volume(field) {
-    const value = fields?.[field.key];
-    if (field.kind === 'multi' && Array.isArray(value)) {
-      return [...new Set(value)].reduce((sum, key) => sum + optionVolume(field, key), 0);
-    }
-    return optionVolume(field, value);
-  }
-  const milk = volume(schema.milk);
-  const formula = volume(schema.formula);
-  return { milk, formula, total: milk + formula };
-}
-
-function feedingBreakdown({ milk, formula }) {
-  return `Молоко ${milk} мл · Смесь ${formula} мл`;
-}
-
 function eventSummary(ev) {
   const type = window.TYPE_BY_KEY[ev.type];
-  if (!type) return ev.labelSnapshot || ev.type;
   const parts = [];
   const feeding = feedingFields(type);
-  const volumes = feeding && feedingVolumes(feeding, ev.fields);
-  if (volumes?.total) parts.push(`${volumes.total} мл`, feedingBreakdown(volumes));
+  const volumes = feedingAmount(ev, feeding);
+  if (volumes?.total) parts.push(`${volumes.total} мл`);
+  if (volumes?.total || volumes?.incomplete) parts.push(feedingBreakdown(volumes));
+  if (!type) return parts.join(' · ') || ev.labelSnapshot || ev.type;
   for (const f of type.fields) {
-    if (volumes?.milk && f === feeding.milk || volumes?.formula && f === feeding.formula) continue;
+    if (volumes && (f === feeding?.milk || f === feeding?.formula)) continue;
     if (f.kind === 'text') continue;
     const v = ev.fields?.[f.key];
     if (v == null || (Array.isArray(v) && v.length === 0)) continue;
@@ -547,6 +515,7 @@ const state = {
   screen: 'onboarding',
   onb: null,                // { step, mode, profileId?, name, age, categories[], themes[] }
   composer: null,           // { recordId }
+  stats: null,              // выбранный день, период и позиция при возврате из записи
   sheet: null,              // { recordId, eventId?, typeKey, draft:{fields,note,moment}, originalMoment }
   editRecord: null,         // { recordId }
 };
@@ -580,11 +549,15 @@ if (document.readyState === 'loading') {
   boot();
 }
 
-let stopFeedingSummary;
+let stopScreenUpdates;
 function setScreen(node) {
-  stopFeedingSummary?.();
-  stopFeedingSummary = null;
+  stopScreenUpdates?.();
+  stopScreenUpdates = null;
   const root = $('#app');
+  if (Chamomile.active && node.matches('.sheet-backdrop')) {
+    Chamomile.showSheet(root, node);
+    return;
+  }
   root.replaceChildren(node);
 }
 
@@ -849,13 +822,10 @@ function renderV3Banners(profile) {
 }
 
 function showFeedingSummary(node, profile) {
-  const schemas = new Map();
-  for (const key of getProfileThemeKeys(profile)) {
-    const fields = feedingFields(window.TYPE_BY_KEY[key]);
-    if (fields) schemas.set(key, fields);
-  }
-  if (!schemas.size) return;
+  const schemas = feedingSchemas(profile);
+  const illustrated = Chamomile.active;
   const summary = $('[data-feeding-summary]', node);
+  if (!illustrated) $('[data-open-stats]', summary).addEventListener('click', () => openFeedingStats());
   let timer;
   let revision = 0;
   async function refresh() {
@@ -865,28 +835,23 @@ function showFeedingSummary(node, profile) {
     const midnight = new Date(now);
     midnight.setHours(24, 0, 0, 0);
     timer = setTimeout(update, midnight - now);
-    // A record can contain events on different days. Its sortMoment is the earliest.
-    const totals = await db.transaction('r', db.events, db.records, async () => {
-      const events = await db.events.where('moment').between(startOfDayIso(now), midnight.toISOString())
-        .filter(e => schemas.has(e.type)).toArray();
-      const ids = [...new Set(events.map(e => e.recordId))];
-      const records = await db.records.bulkGet(ids);
-      const saved = new Set(records.filter(r => r?.profileId === profile.id && r.status === 'saved').map(r => r.id));
-      const result = { count: 0, milk: 0, formula: 0 };
-      for (const event of events) {
-        if (!saved.has(event.recordId)) continue;
-        const volumes = feedingVolumes(schemas.get(event.type), event.fields);
-        if (!volumes.total) continue;
-        result.count++;
-        result.milk += volumes.milk;
-        result.formula += volumes.formula;
-      }
-      return result;
-    });
+    const totals = await readDayActivity(profile.id, schemas, now, illustrated);
     if (current !== revision) return;
-    const { count, milk, formula } = totals;
+    if (totals.upcoming) {
+      clearTimeout(timer);
+      const next = new Date(totals.upcoming);
+      next.setSeconds(0, 0);
+      timer = setTimeout(update, Math.max(0, next - now));
+    }
+    summary.hidden = !schemas.size && !totals.count;
+    if (illustrated) {
+      Chamomile.updateDay(node, now, totals, !summary.hidden);
+      return;
+    }
+    if (summary.hidden) return;
+    const { count } = totals;
     const word = pluralRu(count, ['кормление', 'кормления', 'кормлений']);
-    $('[data-feeding-count]', summary).textContent = `🍼 Сегодня · ${count} ${word} · ${milk + formula} мл`;
+    $('[data-feeding-count]', summary).textContent = `🍼 Сегодня · ${count} ${word} · ${feedingTotalLabel(totals)}`;
     $('[data-feeding-detail]', summary).textContent = feedingBreakdown(totals);
     summary.hidden = false;
   }
@@ -894,7 +859,7 @@ function showFeedingSummary(node, profile) {
   function resume() { if (!document.hidden) update(); }
   document.addEventListener('visibilitychange', resume);
   window.addEventListener('pageshow', resume);
-  stopFeedingSummary = () => {
+  stopScreenUpdates = () => {
     revision++;
     clearTimeout(timer);
     document.removeEventListener('visibilitychange', resume);
@@ -971,6 +936,7 @@ async function renderMain() {
   // inline history link
   $('[data-history]', node).addEventListener('click', () => renderHistory());
 
+  if (Chamomile.active) Chamomile.main(node);
   setScreen(node);
   showFeedingSummary(node, profile);
 }
@@ -984,10 +950,11 @@ function renderTileGrid(root, typeKeys, onTap) {
     tile.type = 'button';
     tile.className = 'tile';
     tile.innerHTML = `
-      <span class="tile-icon">${t.icon}</span>
-      <span class="tile-label">${t.label}</span>
+      <span class="tile-icon">${escapeHtml(t.icon)}</span>
+      <span class="tile-label">${escapeHtml(t.label)}</span>
       <span class="tile-sub">${escapeHtml(t.description || '')}</span>
     `;
+    if (Chamomile.active) Chamomile.tile(tile, t);
     tile.addEventListener('click', () => onTap(k));
     root.appendChild(tile);
   }
@@ -1085,12 +1052,13 @@ function renderEventChip(ev) {
   const summary = eventSummary(ev);
   const tm = fmtTime(ev.moment);
   el.innerHTML = `
-    <span class="chip-icon">${t ? t.icon : '•'}</span>
+    <span class="chip-icon">${escapeHtml(t?.icon || '•')}</span>
     <span class="chip-main">
-      <span class="chip-label">${ev.labelSnapshot || t?.label || ev.type} · ${tm}</span>
+      <span class="chip-label">${escapeHtml(ev.labelSnapshot || t?.label || ev.type)} · ${tm}</span>
       ${summary ? `<span class="chip-sub">${escapeHtml(summary)}</span>` : ''}
     </span>
   `;
+  if (Chamomile.active) Chamomile.chip(el, t);
   el.addEventListener('click', () => {
     openTypeSheet({ recordId: ev.recordId, eventId: ev.id, typeKey: ev.type });
   });
@@ -1134,7 +1102,12 @@ function openProfileSwitcher() {
         await loadUserTypesForActiveProfile();
       }
       close();
-      if (!active) await renderMain();
+      if (active) return;
+      if (state.screen === 'stats') {
+        await openFeedingStats({ ...state.stats, y: 0, listY: 0 });
+      } else {
+        await renderMain();
+      }
     });
     list.appendChild(row);
   }
@@ -1155,6 +1128,7 @@ function openProfileSwitcher() {
   list.appendChild(addRow);
 
   const close = () => node.remove();
+  if (Chamomile.active) Chamomile.closeIcon($('[data-done]', node));
   $('[data-done]', node).addEventListener('click', close);
   node.addEventListener('click', (e) => {
     if (e.target === node) close();
@@ -1197,6 +1171,14 @@ async function renderSettings() {
 
   // v3: «Темы на главном» как отдельный экран удалён — управление темами теперь
   // в Profile detail (flat list + UISwitch), порядок — long-press на главной.
+
+  root.appendChild(sgLabel('Оформление'));
+  const skinGroup = cloneTpl('tpl-skin-picker');
+  const picker = $('[data-skin-picker]', skinGroup);
+  for (const skin of KJSkins.list) picker.add(new Option(skin.label, skin.key));
+  picker.value = document.documentElement.dataset.skin;
+  picker.addEventListener('change', () => KJSkins.select(picker.value));
+  root.appendChild(skinGroup);
 
   // Данные
   root.appendChild(sgLabel('Данные'));
@@ -1332,6 +1314,7 @@ function sgRow(opts) {
 async function clearAllData() {
   db.close();
   await Dexie.delete('kidjournal-v5');
+  KJSkins.select();
   // hard reload — state reset, Dexie reopen fresh
   location.reload();
 }
@@ -2248,6 +2231,8 @@ async function openTypeSheet({ recordId, eventId, typeKey }) {
   state.sheet = {
     recordId,
     eventId: eventId || null,
+    original: ev,
+    changedVolumes: new Set(),
     typeKey,
     draft: {
       fields: JSON.parse(JSON.stringify(ev.fields || {})),
@@ -2274,13 +2259,23 @@ function renderSheet() {
     // v3: optional поле может быть выключено на уровне профиля.
     // Required поля игнорируют override.
     if (!f.required && overrides[f.key] === false) continue;
-    body.appendChild(renderField(f, !!feeding && (f === feeding.milk || f === feeding.formula)));
+    const field = renderField(f, !!feeding && (f === feeding.milk || f === feeding.formula));
+    if (Chamomile.active) Chamomile.field(field, type, f);
+    body.appendChild(field);
   }
   if (feeding) {
     const total = document.createElement('output');
     total.className = 'feeding-total';
     const updateTotal = () => {
-      total.textContent = `Итого ${feedingVolumes(feeding, st.draft.fields).total} мл`;
+      const snapshot = feedingSnapshot(feeding, st.draft.fields, st.original, st.changedVolumes);
+      const amount = feedingAmount({ feeding: snapshot });
+      total.textContent = amount.incomplete ? feedingBreakdown(amount) : `Итого ${amount.total} мл`;
+      if (st.original.feeding) {
+        const current = feedingSnapshot(feeding, st.draft.fields);
+        if (snapshot.milkMl !== current.milkMl || snapshot.formulaMl !== current.formulaMl) {
+          total.textContent += ' · Сохранён прежний объём. Чтобы изменить его, выберите значение заново.';
+        }
+      }
     };
     body.addEventListener('click', updateTotal);
     updateTotal();
@@ -2299,6 +2294,7 @@ function renderSheet() {
 
   const updateReadout = () => {
     momentEl.textContent = fmtTime(st.draft.moment);
+    if (Chamomile.active) Chamomile.updateTime(node, st.draft.moment);
   };
 
   const activateTickByMin = (min) => {
@@ -2327,7 +2323,7 @@ function renderSheet() {
     const val = exactInput.value;
     if (!val) return;
     const [h, m] = val.split(':').map(Number);
-    const picked = new Date();
+    const picked = st.eventId ? new Date(st.draft.moment) : new Date();
     picked.setHours(h, m, 0, 0);
     if (picked.getTime() > Date.now()) picked.setDate(picked.getDate() - 1);
     let snapMin = Math.round(picked.getMinutes() / 15) * 15;
@@ -2368,6 +2364,7 @@ function renderSheet() {
       note: st.draft.note,
       labelSnapshot: type.label,
     };
+    if (feeding) payload.feeding = feedingSnapshot(feeding, st.draft.fields, st.original, st.changedVolumes);
     if (st.eventId) await db.events.update(st.eventId, payload);
     else await db.events.add(payload);
     const events = await db.events.where('recordId').equals(recordId).toArray();
@@ -2385,6 +2382,7 @@ function renderSheet() {
     saveBtn.textContent = 'Готово';
     continueBtn.classList.add('hidden');
   }
+  if (Chamomile.active) Chamomile.eventSheet(node, type, st.draft.moment);
 
   saveBtn.addEventListener('click', async () => {
     const recordId = await commitEvent();
@@ -2462,6 +2460,12 @@ function renderSheet() {
 function renderField(f, feedingVolume = false) {
   const wrap = document.createElement('div');
   wrap.className = 'field';
+  if (feedingVolume) {
+    const changed = state.sheet.changedVolumes;
+    wrap.addEventListener('click', e => {
+      if (e.target.closest('.opt')) changed.add(f.key);
+    });
+  }
   const lbl = document.createElement('div');
   lbl.className = 'lbl';
   lbl.textContent = f.label + (f.required ? ' *' : '');
@@ -2529,9 +2533,13 @@ function renderField(f, feedingVolume = false) {
 // ---------- record edit ----------
 
 async function openRecordEdit(recordId) {
+  const finish = () => {
+    state.editRecord = null;
+    return state.screen === 'stats' ? openFeedingStats(state.stats) : renderMain();
+  };
   state.editRecord = { recordId };
   const record = await db.records.get(recordId);
-  if (!record) { state.editRecord = null; await renderMain(); return; }
+  if (!record) { await finish(); return; }
   const events = await db.events.where('recordId').equals(recordId).toArray();
   events.sort((a,b) => (a.moment > b.moment ? 1 : -1));
 
@@ -2555,22 +2563,19 @@ async function openRecordEdit(recordId) {
   commentEl.value = record.comment || '';
 
   $('[data-cancel]', node).addEventListener('click', async () => {
-    state.editRecord = null;
-    await renderMain();
+    await finish();
   });
   node.addEventListener('click', async (e) => {
-    if (e.target === e.currentTarget) { state.editRecord = null; await renderMain(); }
+    if (e.target === e.currentTarget) { await finish(); }
   });
   $('[data-save]', node).addEventListener('click', async () => {
     await db.records.update(recordId, { comment: commentEl.value });
-    state.editRecord = null;
-    await renderMain();
+    await finish();
   });
   $('[data-delete]', node).addEventListener('click', async () => {
     if (!confirm('Удалить запись целиком?')) return;
     await deleteRecord(recordId);
-    state.editRecord = null;
-    await renderMain();
+    await finish();
   });
 
   setScreen(node);
@@ -2579,6 +2584,7 @@ async function openRecordEdit(recordId) {
 async function renderRecordCard(record) {
   const events = await db.events.where('recordId').equals(record.id).toArray();
   events.sort((a,b) => (a.moment > b.moment ? 1 : -1));
+  if (Chamomile.active) return Chamomile.recordCard(record, events);
   const card = document.createElement('article');
   card.className = 'record-card';
   const head = document.createElement('div');
@@ -2628,6 +2634,7 @@ async function renderHistory() {
     .filter(r => r.status === 'saved')
     .toArray();
   records.sort((a,b) => (b.sortMoment > a.sortMoment ? 1 : -1));
+  $('[data-open-stats]', node).addEventListener('click', () => openFeedingStats());
   const list = $('[data-records]', node);
   const strip = $('[data-day-strip]', node);
   const stripInner = $('[data-day-strip-inner]', node);
@@ -2826,9 +2833,14 @@ function fmtExportNow() {
 
 function eventFieldLines(ev) {
   const type = window.TYPE_BY_KEY[ev.type];
-  if (!type) return [];
   const out = [];
-  for (const f of type.fields) {
+  const schema = feedingFields(type);
+  const amount = feedingAmount(ev, schema);
+  if (amount?.milk) out.push(['Молоко', amount.milk + ' мл']);
+  if (amount?.formula) out.push(['Смесь', amount.formula + ' мл']);
+  if (amount?.incomplete) out.push(['Объём', 'Неполные данные']);
+  for (const f of type?.fields || []) {
+    if (amount && (f === schema?.milk || f === schema?.formula)) continue;
     const v = ev.fields?.[f.key];
     if (v == null || (Array.isArray(v) && v.length === 0) || v === '') continue;
     if (f.kind === 'single') {
@@ -3201,6 +3213,7 @@ const TEMPLATE_LABELS = {
 function openExport() {
   const profile = getActiveProfile();
   const node = cloneTpl('tpl-export');
+  if (Chamomile.active) Chamomile.closeIcon($('[data-cancel]', node));
   const periodRow = $('[data-period]', node);
   const formatRow = $('[data-format]', node);
   const templateRow = $('[data-template]', node);
